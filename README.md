@@ -41,7 +41,7 @@ Every Monday 9AM1
 
 ## Setup
 
-1. Import `Fragrance_Competitor_Price_Comparison__Weekly____FIXED_V3.json` into n8n (**Workflows → Import from File**).
+1. Import `Fragrance_Competitor_Price_Comparison__Weekly.json` into n8n (**Workflows → Import from File**).
 2. Reconnect credentials on each node (they are not exported for security):
    - `Run an Actor and get dataset1`, `Puppeteer Scrape Competitors`, `Puppeteer Scrape Competitors4` → your Apify API credential
    - `Clear Comparison Sheet1`, `Write Comparison to Sheet1` → your Google Sheets OAuth2 credential
