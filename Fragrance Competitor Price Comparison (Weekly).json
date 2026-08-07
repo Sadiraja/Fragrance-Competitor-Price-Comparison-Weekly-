@@ -1,0 +1,580 @@
+{
+  "name": "Fragrance Competitor Price Comparison (Weekly) — FIXED V3",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// SINGLE NODE: Extract, Merge & Compare All Products\n// ============================================\n\nconst items = $input.all();\n\n// Store all products by source\nconst productSources = {\n  fragranceFocus: [],\n  fragranceNet: [],\n  nyFragrance: []\n};\n\n// Helper: Extract name and price from ANY format\nfunction extractProductData(rawData, sourceUrl) {\n  const products = [];\n  \n  // Handle different response formats from Apify\n  let dataArray = [];\n  \n  if (Array.isArray(rawData)) {\n    dataArray = rawData;\n  } else if (rawData.data && Array.isArray(rawData.data)) {\n    dataArray = rawData.data;\n  } else if (rawData.results && Array.isArray(rawData.results)) {\n    dataArray = rawData.results;\n  } else if (rawData.products && Array.isArray(rawData.products)) {\n    dataArray = rawData.products;\n  } else if (rawData.name && rawData.price) {\n    dataArray = [rawData];\n  } else if (typeof rawData === 'object') {\n    // Try to find any array in the object\n    for (const key in rawData) {\n      if (Array.isArray(rawData[key]) && rawData[key].length > 0) {\n        if (rawData[key][0].name || rawData[key][0].price) {\n          dataArray = rawData[key];\n          break;\n        }\n      }\n    }\n  }\n  \n  // Extract name and price from each item\n  for (const item of dataArray) {\n    let name = null;\n    let price = null;\n    \n    // Try different field names\n    name = item.name || item.title || item.product_name || item.productName || \n           item.label || item.value?.name || item.userData?.name;\n    \n    price = item.price || item.current_price || item.product_price || \n            item.price_raw || item.amount || item.value?.price;\n    \n    // If still not found, try regex on stringified item\n    if (!name || !price) {\n      const str = JSON.stringify(item);\n      const nameMatch = str.match(/name[\"']?\\s*:\\s*[\"']([^\"']+)[\"']/i);\n      const priceMatch = str.match(/price[\"']?\\s*:\\s*[\"']?(\\$?\\d+\\.?\\d*)[\"']?/i);\n      if (nameMatch) name = nameMatch[1];\n      if (priceMatch) price = priceMatch[1];\n    }\n    \n    if (name && price) {\n      // Clean price\n      let cleanPrice = String(price);\n      if (!cleanPrice.includes('$')) {\n        const numMatch = cleanPrice.match(/(\\d+(?:\\.\\d+)?)/);\n        if (numMatch) cleanPrice = '$' + numMatch[1];\n      }\n      \n      // Parse numeric value\n      const numMatch = String(price).match(/(\\d+(?:\\.\\d+)?)/);\n      const priceNum = numMatch ? parseFloat(numMatch[0]) : null;\n      \n      products.push({\n        name: name.trim(),\n        name_lower: name.trim().toLowerCase(),\n        price_raw: cleanPrice,\n        price_num: priceNum,\n        source_url: sourceUrl\n      });\n    }\n  }\n  \n  return products;\n}\n\n// Collect and extract all products from each source\nfor (const item of items) {\n  const data = item.json;\n  const sourceUrl = data.url || data.source_url || '';\n  \n  if (sourceUrl.includes('fragrancefocus') || data.source === 'fragrance_focus') {\n    const products = extractProductData(data, sourceUrl);\n    productSources.fragranceFocus.push(...products);\n  } \n  else if (sourceUrl.includes('fragrance.net') || data.source === 'fragrance_net') {\n    const products = extractProductData(data, sourceUrl);\n    productSources.fragranceNet.push(...products);\n  }\n  else if (sourceUrl.includes('newyorkfragranceinc') || data.source === 'ny_fragrance') {\n    const products = extractProductData(data, sourceUrl);\n    productSources.nyFragrance.push(...products);\n  }\n}\n\nconsole.log(`Extracted: ${productSources.fragranceFocus.length} from FF`);\nconsole.log(`Extracted: ${productSources.fragranceNet.length} from FN`);\nconsole.log(`Extracted: ${productSources.nyFragrance.length} from NY`);\n\n// ============================================\n// SMART PRODUCT MATCHING\n// ============================================\n\n// Create lookup maps\nconst ffMap = new Map();\nfor (const p of productSources.fragranceFocus) {\n  ffMap.set(p.name_lower, p);\n}\n\nconst fnMap = new Map();\nfor (const p of productSources.fragranceNet) {\n  fnMap.set(p.name_lower, p);\n  // Also add without common suffixes\n  const simplified = p.name_lower.replace(/\\s+(eau de parfum|edp|perfume|cologne|spray).*$/, '');\n  if (simplified !== p.name_lower) {\n    fnMap.set(simplified, p);\n  }\n}\n\nconst nyMap = new Map();\nfor (const p of productSources.nyFragrance) {\n  nyMap.set(p.name_lower, p);\n  const simplified = p.name_lower.replace(/\\s+(eau de parfum|edp|perfume|cologne|spray).*$/, '');\n  if (simplified !== p.name_lower) {\n    nyMap.set(simplified, p);\n  }\n}\n\n// Fuzzy matching function\nfunction findMatch(name, map, threshold = 0.6) {\n  const nameLower = name.toLowerCase();\n  \n  // Direct match\n  if (map.has(nameLower)) return map.get(nameLower);\n  \n  // Word-based matching\n  const nameWords = nameLower.split(' ').filter(w => w.length > 2);\n  let bestMatch = null;\n  let bestScore = 0;\n  \n  for (const [key, product] of map.entries()) {\n    let score = 0;\n    for (const word of nameWords) {\n      if (key.includes(word)) score++;\n    }\n    // Brand match (first word) is weighted higher\n    if (nameWords[0] && key.includes(nameWords[0])) score += 2;\n    \n    const normalizedScore = score / (nameWords.length + 2);\n    if (normalizedScore > bestScore && normalizedScore >= threshold) {\n      bestScore = normalizedScore;\n      bestMatch = product;\n    }\n  }\n  \n  return bestMatch;\n}\n\n// ============================================\n// BUILD COMPARISON TABLE\n// ============================================\n\nconst comparisons = [];\nconst allProductNames = new Set();\n\n// Collect all unique product names from ALL sources\nfor (const p of productSources.fragranceFocus) allProductNames.add(p.name);\nfor (const p of productSources.fragranceNet) allProductNames.add(p.name);\nfor (const p of productSources.nyFragrance) allProductNames.add(p.name);\n\nfor (const productName of allProductNames) {\n  const ff = ffMap.get(productName.toLowerCase()) || findMatch(productName, ffMap);\n  const fn = fnMap.get(productName.toLowerCase()) || findMatch(productName, fnMap);\n  const ny = nyMap.get(productName.toLowerCase()) || findMatch(productName, nyMap);\n  \n  const myPrice = ff?.price_num;\n  const fnPrice = fn?.price_num;\n  const nyPrice = ny?.price_num;\n  \n  // Calculate comparisons\n  let vsFn = 'Not Found';\n  let vsNy = 'Not Found';\n  let fnVsNy = 'Not Found';\n  let lowestPrice = null;\n  let lowestSource = null;\n  \n  if (myPrice && fnPrice) {\n    vsFn = myPrice < fnPrice ? 'LOWER ✅' : myPrice > fnPrice ? 'HIGHER ⚠️' : 'SAME';\n  }\n  \n  if (myPrice && nyPrice) {\n    vsNy = myPrice < nyPrice ? 'LOWER ✅' : myPrice > nyPrice ? 'HIGHER ⚠️' : 'SAME';\n  }\n  \n  if (fnPrice && nyPrice) {\n    fnVsNy = fnPrice < nyPrice ? 'FN cheaper' : fnPrice > nyPrice ? 'NY cheaper' : 'Same price';\n  }\n  \n  // Find global lowest\n  const priceOptions = [];\n  if (myPrice) priceOptions.push({ price: myPrice, source: 'FragranceFocus' });\n  if (fnPrice) priceOptions.push({ price: fnPrice, source: 'Fragrance.net' });\n  if (nyPrice) priceOptions.push({ price: nyPrice, source: 'NY Fragrance' });\n  \n  if (priceOptions.length > 0) {\n    priceOptions.sort((a, b) => a.price - b.price);\n    lowestPrice = priceOptions[0].price;\n    lowestSource = priceOptions[0].source;\n  }\n  \n  // Calculate price difference\n  let priceDiff = null;\n  let diffPercent = null;\n  if (myPrice && lowestPrice && myPrice > lowestPrice) {\n    priceDiff = myPrice - lowestPrice;\n    diffPercent = ((priceDiff / lowestPrice) * 100).toFixed(1);\n  }\n  \n  comparisons.push({\n    json: {\n      product_name: productName,\n      // Prices\n      my_price: ff?.price_raw || 'Not Found',\n      fragrance_net_price: fn?.price_raw || 'Not Found',\n      ny_fragrance_price: ny?.price_raw || 'Not Found',\n      // Numerical values\n      my_price_num: myPrice,\n      fn_price_num: fnPrice,\n      ny_price_num: nyPrice,\n      // Comparisons\n      vs_fragrance_net: vsFn,\n      vs_ny_fragrance: vsNy,\n      competitor_comparison: fnVsNy,\n      // Lowest price insights\n      lowest_price: lowestPrice ? `$${lowestPrice.toFixed(2)}` : 'N/A',\n      lowest_source: lowestSource || 'N/A',\n      price_difference: priceDiff ? `$${priceDiff.toFixed(2)}` : null,\n      difference_percent: diffPercent ? `${diffPercent}%` : null,\n      // Status\n      needs_action: (vsFn === 'HIGHER ⚠️' || vsNy === 'HIGHER ⚠️') ? 'Yes' : 'No',\n      alert_level: (vsFn === 'HIGHER ⚠️' && vsNy === 'HIGHER ⚠️') ? 'HIGH' : \n                    (vsFn === 'HIGHER ⚠️' || vsNy === 'HIGHER ⚠️') ? 'MEDIUM' : 'GOOD',\n      // Metadata\n      scraped_date: new Date().toLocaleDateString('en-US'),\n      timestamp: new Date().toISOString()\n    }\n  });\n}\n\n// Sort: HIGH alert first, then by price difference\ncomparisons.sort((a, b) => {\n  const alertOrder = { 'HIGH': 0, 'MEDIUM': 1, 'GOOD': 2 };\n  const alertCompare = alertOrder[a.json.alert_level] - alertOrder[b.json.alert_level];\n  if (alertCompare !== 0) return alertCompare;\n  \n  // Then by price difference (largest first)\n  const aDiff = parseFloat(a.json.price_difference?.replace('$', '') || 0);\n  const bDiff = parseFloat(b.json.price_difference?.replace('$', '') || 0);\n  return bDiff - aDiff;\n});\n\nreturn comparisons;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -320,
+        208
+      ],
+      "id": "2bfbcc03-7150-4ccb-b09a-cae895f2e99f",
+      "name": "Build All Comparison Rows"
+    },
+    {
+      "parameters": {
+        "operation": "clear",
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/18NiOasRt6h5lZbJyXpxKbjPDhKXujKGGHgA283-w8bc",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Pricing Analysis",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18NiOasRt6h5lZbJyXpxKbjPDhKXujKGGHgA283-w8bc/edit#gid=0"
+        }
+      },
+      "id": "4ff6f716-2c5f-4187-b691-305048f79990",
+      "name": "Clear Comparison Sheet1",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        0,
+        -32
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "rVVo0LWsJjfdwJwR",
+          "name": "saadali"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/18NiOasRt6h5lZbJyXpxKbjPDhKXujKGGHgA283-w8bc",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Pricing Analysis"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "product_name",
+              "displayName": "product_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "my_price",
+              "displayName": "my_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "fragrance_net_price",
+              "displayName": "fragrance_net_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "ny_fragrance_price",
+              "displayName": "ny_fragrance_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "my_price_num",
+              "displayName": "my_price_num",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "ny_price_num",
+              "displayName": "ny_price_num",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "vs_fragrance_net",
+              "displayName": "vs_fragrance_net",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "vs_ny_fragrance",
+              "displayName": "vs_ny_fragrance",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "competitor_comparison",
+              "displayName": "competitor_comparison",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lowest_price",
+              "displayName": "lowest_price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "lowest_source",
+              "displayName": "lowest_source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "price_difference",
+              "displayName": "price_difference",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "difference_percent",
+              "displayName": "difference_percent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "needs_action",
+              "displayName": "needs_action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "alert_level",
+              "displayName": "alert_level",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "scraped_date",
+              "displayName": "scraped_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "02b25494-602a-4195-a27f-22e65aebfcc5",
+      "name": "Write Comparison to Sheet1",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        128,
+        112
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "rVVo0LWsJjfdwJwR",
+          "name": "saadali"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Find ALL products where our price is higher than ANY competitor\nconst items = $input.all();\nconst higherThanAny = [];\nconst higherThanBoth = [];\n\nfor (const item of items) {\n  const d = item.json;\n  const myPrice = d.my_price_num;\n  const fnPrice = d.fragrance_net_num;\n  const nyPrice = d.ny_fragrance_num;\n  \n  let higherThanOne = false;\n  let higherThanBothCount = 0;\n  \n  if (myPrice && fnPrice && myPrice > fnPrice) {\n    higherThanOne = true;\n    higherThanBothCount++;\n  }\n  if (myPrice && nyPrice && myPrice > nyPrice) {\n    higherThanOne = true;\n    higherThanBothCount++;\n  }\n  \n  if (higherThanOne) {\n    higherThanAny.push({\n      ...d,\n      higherThanBoth: higherThanBothCount === 2\n    });\n  }\n  \n  if (higherThanBothCount === 2) {\n    higherThanBoth.push(d);\n  }\n}\n\nif (higherThanAny.length === 0) {\n  return [{\n    json: {\n      summary: '✅ NO PRICING ISSUES FOUND - All prices are competitive!',\n      count: 0,\n      higherThanBoth: 0,\n      needsImmediateAction: 0\n    }\n  }];\n}\n\n// Build detailed summary\nconst date = new Date().toLocaleDateString('en-US');\nlet message = `⚠️ WEEKLY PRICE ALERT - ${date}\\n`;\nmessage += `═'.repeat(50)}\\n\\n`;\nmessage += `📊 SUMMARY:\\n`;\nmessage += `• Products priced higher than at least one competitor: ${higherThanAny.length}\\n`;\nmessage += `• Products priced higher than BOTH competitors: ${higherThanBoth.length}\\n`;\nmessage += `• Total products analyzed: ${items.length}\\n\\n`;\n\nif (higherThanBoth.length > 0) {\n  message += `🚨 URGENT: Products priced higher than BOTH competitors:\\n`;\n  message += `─'.repeat(50)}\\n`;\n  for (const item of higherThanBoth.slice(0, 10)) {\n    message += `\\n📦 ${item.product_name}\\n`;\n    message += `   Our price: ${item.my_price}\\n`;\n    message += `   Fragrance.net: ${item.fragrance_net_price}\\n`;\n    message += `   NY Fragrance: ${item.ny_fragrance_price}\\n`;\n    message += `   Potential loss: $${(item.my_price_num - Math.min(item.fragrance_net_num, item.ny_fragrance_num)).toFixed(2)}\\n`;\n  }\n  if (higherThanBoth.length > 10) {\n    message += `\\n... and ${higherThanBoth.length - 10} more products\\n`;\n  }\n}\n\nmessage += `\\n${'─'.repeat(50)}\\n`;\nmessage += `📋 Complete comparison sheet:\\n`;\nmessage += `https://docs.google.com/spreadsheets/d/18NiOasRt6h5lZbJyXpxKbjPDhKXujKGGHgA283-w8bc\\n\\n`;\nmessage += `💡 Recommended actions:\\n`;\nmessage += `1. Review products marked \"HIGHER ⚠️\" in the spreadsheet\\n`;\nmessage += `2. Consider price adjustments for products higher than both competitors\\n`;\nmessage += `3. Monitor competitor pricing trends weekly\\n`;\n\nreturn [{\n  json: {\n    summary: message,\n    count: higherThanAny.length,\n    higherThanBoth: higherThanBoth.length,\n    needsImmediateAction: higherThanBoth.length,\n    alertLevel: higherThanBoth.length > 5 ? 'HIGH' : higherThanBoth.length > 0 ? 'MEDIUM' : 'LOW',\n    products: higherThanAny.slice(0, 25)\n  }\n}];"
+      },
+      "id": "566c557f-76b2-431b-962c-1dd43674e7f8",
+      "name": "Generate Price Alert Summary1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -96,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "saadalimubarack@email.com",
+        "subject": "=⚠️ Weekly Fragrance Price Alert — {{ $json.count }} items flagged ({{ $now.format('MMM DD YYYY') }})",
+        "message": "={{ $json.summary }}\n\nFull sheet:\nhttps://docs.google.com/spreadsheets/d/18NiOasRt6h5lZbJyXpxKbjPDhKXujKGGHgA283-w8bc",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "67afe631-3057-452d-96b0-2548c3763a1f",
+      "name": "Send Email Alert1",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        128,
+        304
+      ],
+      "webhookId": "39d0f7f8-f719-4dd9-988b-a2641d97ee90",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "xb4ON38enY2GMSZS",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "numberInputs": 3
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        -544,
+        192
+      ],
+      "id": "0fdca99b-6986-497f-8974-94857f71a48e",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "fieldsToAggregate": {
+          "fieldToAggregate": [
+            {}
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        -176,
+        -16
+      ],
+      "id": "8b75447d-25b1-44d9-9c0d-f0609ac66b97",
+      "name": "Aggregate"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "id": "9dc199f8-6ba4-427d-bdf4-251a36c2efb3",
+      "name": "Every Monday 9AM1",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -1120,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "Run actor and get dataset",
+        "actorId": {
+          "__rl": true,
+          "value": "paOtbjvyUiNsr1Qms",
+          "mode": "list",
+          "cachedResultName": "AI Web Scraper (apify/ai-web-scraper)",
+          "cachedResultUrl": "https://console.apify.com/actors/paOtbjvyUiNsr1Qms/input"
+        },
+        "customBody": "{\n  \"startUrls\": [\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=1\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=2\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=3\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=4\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=5\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=6\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=7\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=8\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=9\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=10\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=11\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=12\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=13\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=14\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=15\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=16\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=17\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=18\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=19\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=20\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=21\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=22\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=23\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=24\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=25\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=26\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=27\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=28\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=29\"\n          },\n          {\n            \"url\": \"https://fragrancefocus.com/collections/all?page=30\"\n          }\n        ],\n  \"prompt\": \"Extract ALL products from this page and other pages too. For each product, get: name, price. Return as JSON array: [{\\\"name\\\": \\\"product name\\\", \\\"price\\\": \\\"$XX.XX\\\"}]\",\n  \"maxPagesPerCrawl\": 5,\n  \"maxCrawlingDepth\": 2\n}",
+        "timeout": 60000
+      },
+      "type": "@apify/n8n-nodes-apify.apify",
+      "typeVersion": 1,
+      "position": [
+        -896,
+        0
+      ],
+      "id": "cd043bda-87af-48a2-b440-01c6ca3e557c",
+      "name": "Run an Actor and get dataset1",
+      "credentials": {
+        "apifyApi": {
+          "id": "MbIx3L9UEc9RebIL",
+          "name": "Apify account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "Run actor and get dataset",
+        "actorId": {
+          "__rl": true,
+          "value": "paOtbjvyUiNsr1Qms",
+          "mode": "list",
+          "cachedResultName": "AI Web Scraper (apify/ai-web-scraper)",
+          "cachedResultUrl": "https://console.apify.com/actors/paOtbjvyUiNsr1Qms/input"
+        },
+        "customBody": "{\n  \"startUrls\": [\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/paco-rabanne/invictus/edt#509033\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/dolce-and-gabbana/d-and-g-light-blue/edt#120682\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/carolina-herrera/ch-good-girl/eau-de-parfum#288609\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/fragrances/calvin-klein/ck-one/edt#115760\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/christian-dior/dior-sauvage/edt#283046\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/christian-dior/dior-addict/eau-de-parfum#256046\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/nautica/nautica-voyage/edt#146363\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/afnan-perfumes/afnan-supremacy-silver/eau-de-parfum#299206\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/afnan-perfumes/afnan-9-pm/eau-de-parfum#325997\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/ariana-grande/ari-by-ariana-grande/eau-de-parfum#280094\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/ariana-grande/cloud-ariana-grande/eau-de-parfum#335865\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/fragrances/calvin-klein/ck-one/edt#115760\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/calvin-klein/eternity/eau-de-parfum#117740\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/calvin-klein/obsession/eau-de-parfum#120689\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/carolina-herrera/212/edt#126544\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/carolina-herrera/212/edt#125931\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/dolce-and-gabbana/dolce-and-gabbana-devotion/eau-de-parfum#430036\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/cologne/dolce-and-gabbana/dolce-and-gabbana-k/eau-de-parfum#366079\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/dolce-and-gabbana/dolce-and-gabbana-devotion/eau-de-parfum#430036\"\n          },\n          {\n            \"url\": \"https://www.fragrancenet.com/perfume/paco-rabanne/paco-rabanne-lady-million/eau-de-parfum#202792\"\n          }\n          \n         \n          \n        ],\n  \"prompt\": \"Extract ALL products from this page . For each product, return: {\\\"name\\\": \\\"product name\\\", \\\"price\\\": \\\" \\\"}. Return as JSON array.\",\n  \"maxPagesPerCrawl\": 5,\n  \"maxCrawlingDepth\": 2\n}",
+        "timeout": 60000
+      },
+      "type": "@apify/n8n-nodes-apify.apify",
+      "typeVersion": 1,
+      "position": [
+        -896,
+        192
+      ],
+      "id": "927d995c-1190-44a8-a40a-7b4a356dbb00",
+      "name": "Puppeteer Scrape Competitors",
+      "credentials": {
+        "apifyApi": {
+          "id": "MbIx3L9UEc9RebIL",
+          "name": "Apify account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "Run actor and get dataset",
+        "actorId": {
+          "__rl": true,
+          "value": "paOtbjvyUiNsr1Qms",
+          "mode": "list",
+          "cachedResultName": "AI Web Scraper (apify/ai-web-scraper)",
+          "cachedResultUrl": "https://console.apify.com/actors/paOtbjvyUiNsr1Qms/input"
+        },
+        "customBody": "{\n  \"startUrls\":[\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=1\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=2\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=3\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=4\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=5\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=6\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=7\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=8\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=9\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=10\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=11\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=12\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=13\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=14\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=15\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=16\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=17\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=18\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=19\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=20\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=21\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=22\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=23\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=24\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=25\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=26\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=27\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=28\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=29\"\n          },\n          {\n            \"url\": \"https://newyorkfragranceinc.com/collections/all?page=30\"\n          }\n        ],\n  \"prompt\": \"Extract ALL products from this page  and other pages too. Return as JSON array: [{\\\"name\\\": \\\"product name\\\", \\\"price\\\": \\\"$XX.XX\\\"}]\",\n  \"maxPagesPerCrawl\": 5,\n  \"maxCrawlingDepth\": 2\n}",
+        "timeout": 600000
+      },
+      "type": "@apify/n8n-nodes-apify.apify",
+      "typeVersion": 1,
+      "position": [
+        -896,
+        384
+      ],
+      "id": "85fed6bc-dc7d-452f-8861-9b23fb6258c7",
+      "name": "Puppeteer Scrape Competitors4",
+      "credentials": {
+        "apifyApi": {
+          "id": "MbIx3L9UEc9RebIL",
+          "name": "Apify account 2"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Build Comparison Rows (8 products)": {
+      "main": [
+        [
+          {
+            "node": "Generate Price Alert Summary",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Clear Comparison Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build All Comparison Rows": {
+      "main": [
+        [
+          {
+            "node": "Generate Price Alert Summary1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Write Comparison to Sheet1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Aggregate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clear Comparison Sheet1": {
+      "main": [
+        []
+      ]
+    },
+    "Generate Price Alert Summary1": {
+      "main": [
+        [
+          {
+            "node": "Send Email Alert1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Build All Comparison Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate": {
+      "main": [
+        [
+          {
+            "node": "Clear Comparison Sheet1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Monday 9AM1": {
+      "main": [
+        [
+          {
+            "node": "Puppeteer Scrape Competitors4",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Run an Actor and get dataset1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Puppeteer Scrape Competitors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run an Actor and get dataset1": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Puppeteer Scrape Competitors": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Puppeteer Scrape Competitors4": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "adfd9b4d-8eb3-4a9e-b208-432f1cc343ed",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "f5eb34f1c9a477649a7190ad4923695c76d2c214d0cf980f9e784358a019625a"
+  },
+  "id": "Z7YDL5pjKKw7AdyU",
+  "tags": []
+}
